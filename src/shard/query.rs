@@ -10923,11 +10923,19 @@ fn vertex_id_literals(values: &[VertexPropertyValue]) -> Option<Vec<VertexId>> {
 
 #[cfg(feature = "opencypher")]
 fn vertex_id_literal(value: &VertexPropertyValue) -> Option<VertexId> {
+    const U64_EXCLUSIVE_UPPER: f64 = 18446744073709551616.0;
     match value {
         VertexPropertyValue::Integer(value) => Some(*value),
         VertexPropertyValue::SignedInteger(value) => VertexId::try_from(*value).ok(),
-        VertexPropertyValue::Float(_)
-        | VertexPropertyValue::Bool(_)
+        VertexPropertyValue::Float(value) => {
+            let raw = value.0;
+            if raw.is_finite() && raw >= 0.0 && raw < U64_EXCLUSIVE_UPPER && raw.floor() == raw {
+                Some(raw as VertexId)
+            } else {
+                None
+            }
+        }
+        VertexPropertyValue::Bool(_)
         | VertexPropertyValue::String(_)
         | VertexPropertyValue::Date(_)
         | VertexPropertyValue::List(_) => None,
@@ -12000,4 +12008,70 @@ fn relationship_rows_for_edge(
         ));
     }
     rows
+}
+
+#[cfg(all(test, feature = "opencypher"))]
+mod tests {
+    use std::sync::Arc;
+
+    use slatedb::object_store::memory::InMemory;
+
+    use super::*;
+    use crate::{GraphOpenOptions, QueryContext, QueryFloat, QueryValue};
+
+    #[test]
+    fn vertex_id_literals_keeps_exact_integral_non_negative_floats() {
+        let values = vec![
+            VertexPropertyValue::Integer(1),
+            VertexPropertyValue::Float(QueryFloat(2.0)),
+            VertexPropertyValue::Float(QueryFloat(-0.0)),
+            VertexPropertyValue::Float(QueryFloat(2.5)),
+            VertexPropertyValue::Float(QueryFloat(-1.0)),
+            VertexPropertyValue::Float(QueryFloat(f64::NAN)),
+            VertexPropertyValue::Float(QueryFloat(f64::INFINITY)),
+            VertexPropertyValue::Float(QueryFloat(18446744073709551616.0)),
+            VertexPropertyValue::String("x".to_string()),
+        ];
+        assert_eq!(vertex_id_literals(&values), Some(vec![1, 2, 0]));
+    }
+
+    #[tokio::test]
+    async fn vertex_id_in_list_with_mixed_int_and_float_returns_all_matching_nodes() {
+        let store = Arc::new(InMemory::new());
+        let shard = GraphShard::open_standalone_writer_with_options("repro-in-float", store, GraphOpenOptions::default())
+            .await
+            .unwrap();
+
+        shard
+            .execute_opencypher(
+                QueryContext::new("cell-0", "create-in-float"),
+                "CREATE (a:Person {id: 1})-[:R]->(b:Person {id: 2})",
+            )
+            .await
+            .unwrap();
+
+        let mixed = shard
+            .execute_opencypher_rows(
+                QueryContext::new("cell-0", "query-in-float"),
+                "MATCH (n:Person) WHERE n.id IN [1, 2.0] RETURN n.id AS id ORDER BY id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(mixed.rows.len(), 2);
+        assert_eq!(mixed.rows[0].values, vec![QueryValue::VertexId(1)]);
+        assert_eq!(mixed.rows[1].values, vec![QueryValue::VertexId(2)]);
+
+        let unlabelled = shard
+            .execute_opencypher_rows(
+                QueryContext::new("cell-0", "query-in-float-unlabelled"),
+                "MATCH (n) WHERE n.id IN [1, 2.0, 2.5, -1.0] RETURN n.id AS id ORDER BY id",
+            )
+            .await
+            .unwrap();
+        assert_eq!(unlabelled.rows.len(), 2);
+        assert_eq!(unlabelled.rows[0].values, vec![QueryValue::VertexId(1)]);
+        assert_eq!(unlabelled.rows[1].values, vec![QueryValue::VertexId(2)]);
+
+        shard.close().await.unwrap();
+    }
 }
