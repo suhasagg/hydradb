@@ -271,14 +271,107 @@ fn compare_optional_values(
     compare_values(operator, left.as_deref()?, right.as_deref()?)
 }
 
+fn semantic_partial_cmp(left: &CypherValue, right: &CypherValue) -> Option<Ordering> {
+    use CypherValue::*;
+
+    match (left, right) {
+        (Boolean(left), Boolean(right)) => Some(left.cmp(right)),
+        (Float(left), _) if left.is_nan() => None,
+        (_, Float(right)) if right.is_nan() => None,
+        (
+            Integer(_) | Float(_) | Decimal(_),
+            Integer(_) | Float(_) | Decimal(_),
+        ) => Some(semantic_cmp(left, right)),
+        (String(left), String(right)) => Some(left.cmp(right)),
+        (Bytes(left), Bytes(right)) => Some(left.cmp(right)),
+        (Date(left), Date(right)) => Some(left.cmp(right)),
+        (LocalTime(left), LocalTime(right)) => Some(left.cmp(right)),
+        (Time(left), Time(right)) => Some(left.cmp(right)),
+        (LocalDateTime(left), LocalDateTime(right)) => Some(left.cmp(right)),
+        (DateTime(left), DateTime(right)) => Some(left.cmp(right)),
+        (List(left), List(right)) => {
+            for (l, r) in left.iter().zip(right.iter()) {
+                match semantic_partial_cmp(l, r)? {
+                    Ordering::Equal => continue,
+                    non_equal => return Some(non_equal),
+                }
+            }
+            Some(left.len().cmp(&right.len()))
+        }
+        _ => None,
+    }
+}
+
 fn compare_values(operator: GraphBinaryOperator, left: &CypherValue, right: &CypherValue) -> Option<bool> {
-    Some(match operator {
-        GraphBinaryOperator::Equal => return semantic_eq_three_valued(left, right),
-        GraphBinaryOperator::NotEqual => return semantic_eq_three_valued(left, right).map(|equal| !equal),
-        GraphBinaryOperator::LessThan => semantic_cmp(left, right) == Ordering::Less,
-        GraphBinaryOperator::LessThanOrEqual => semantic_cmp(left, right) != Ordering::Greater,
-        GraphBinaryOperator::GreaterThan => semantic_cmp(left, right) == Ordering::Greater,
-        GraphBinaryOperator::GreaterThanOrEqual => semantic_cmp(left, right) != Ordering::Less,
+    match operator {
+        GraphBinaryOperator::Equal => semantic_eq_three_valued(left, right),
+        GraphBinaryOperator::NotEqual => semantic_eq_three_valued(left, right).map(|equal| !equal),
+        GraphBinaryOperator::LessThan => semantic_partial_cmp(left, right).map(|ordering| ordering == Ordering::Less),
+        GraphBinaryOperator::LessThanOrEqual => semantic_partial_cmp(left, right).map(|ordering| ordering != Ordering::Greater),
+        GraphBinaryOperator::GreaterThan => semantic_partial_cmp(left, right).map(|ordering| ordering == Ordering::Greater),
+        GraphBinaryOperator::GreaterThanOrEqual => semantic_partial_cmp(left, right).map(|ordering| ordering != Ordering::Less),
         _ => unreachable!("only comparison operators construct this UDF"),
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{Array, BooleanArray};
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::prelude::{col, SessionContext};
+    use hydradb_graph_types::{canonical_value_data_type, value_array, CypherValue};
+
+    use super::*;
+
+    #[test]
+    fn ordered_comparison_returns_null_for_incomparable_types_and_nan() {
+        futures::executor::block_on(async {
+            let ctx = SessionContext::new();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("l", canonical_value_data_type(), true),
+                Field::new("r", canonical_value_data_type(), true),
+            ]));
+            let left = Arc::new(
+                value_array(&[
+                    CypherValue::String("hello".into()),
+                    CypherValue::Boolean(true),
+                    CypherValue::Float(f64::NAN),
+                    CypherValue::Integer(20),
+                    CypherValue::Float(10.0),
+                ])
+                .unwrap(),
+            );
+            let right = Arc::new(
+                value_array(&[
+                    CypherValue::Integer(10),
+                    CypherValue::Integer(10),
+                    CypherValue::Integer(10),
+                    CypherValue::Integer(10),
+                    CypherValue::Integer(10),
+                ])
+                .unwrap(),
+            );
+            let batch = RecordBatch::try_new(schema, vec![left, right]).unwrap();
+
+            let cmp_gt = semantic_comparison(GraphBinaryOperator::GreaterThan, col("l"), col("r")).unwrap();
+            let cmp_lte = semantic_comparison(GraphBinaryOperator::LessThanOrEqual, col("l"), col("r")).unwrap();
+            let df = ctx
+                .read_batch(batch)
+                .unwrap()
+                .select(vec![cmp_gt.alias("gt"), cmp_lte.alias("lte")])
+                .unwrap();
+            let batches = df.collect().await.unwrap();
+
+            let gt_col = batches[0].column(0).as_any().downcast_ref::<BooleanArray>().unwrap();
+            let gt: Vec<Option<bool>> = (0..gt_col.len()).map(|i| (!gt_col.is_null(i)).then(|| gt_col.value(i))).collect();
+            assert_eq!(gt, vec![None, None, None, Some(true), Some(false)]);
+
+            let lte_col = batches[0].column(1).as_any().downcast_ref::<BooleanArray>().unwrap();
+            let lte: Vec<Option<bool>> = (0..lte_col.len()).map(|i| (!lte_col.is_null(i)).then(|| lte_col.value(i))).collect();
+            assert_eq!(lte, vec![None, None, None, Some(false), Some(true)]);
+        });
+    }
 }
