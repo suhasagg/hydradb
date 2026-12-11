@@ -1163,7 +1163,7 @@ impl GraphShard {
 
         if !union_all {
             let mut seen = BTreeSet::new();
-            rows.retain(|row| seen.insert(row.values.clone()));
+            rows.retain(|row| seen.insert(row.values.iter().cloned().map(SemanticQueryValue).collect::<Vec<_>>()));
         }
 
         let projected = rows
@@ -11651,26 +11651,72 @@ impl Ord for SemanticQueryValue {
 }
 
 #[cfg(feature = "opencypher")]
+fn query_value_as_bool(value: &QueryValue) -> Option<bool> {
+    match value {
+        QueryValue::Bool(value) | QueryValue::Property(VertexPropertyValue::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn query_value_as_numeric(value: &QueryValue) -> Option<VertexPropertyValue> {
+    match value {
+        QueryValue::VertexId(value) | QueryValue::Count(value) | QueryValue::Property(VertexPropertyValue::Integer(value)) => {
+            Some(VertexPropertyValue::Integer(*value))
+        }
+        QueryValue::Property(VertexPropertyValue::SignedInteger(value)) => Some(VertexPropertyValue::SignedInteger(*value)),
+        QueryValue::Float(value) | QueryValue::Property(VertexPropertyValue::Float(value)) => Some(VertexPropertyValue::Float(*value)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn property_list_to_query_values(list: &crate::VertexPropertyList) -> Vec<QueryValue> {
+    match list {
+        crate::VertexPropertyList::Empty => Vec::new(),
+        crate::VertexPropertyList::Bool(values) => values.iter().copied().map(QueryValue::Bool).collect(),
+        crate::VertexPropertyList::Integer(values) => values
+            .iter()
+            .map(|value| match value {
+                crate::VertexPropertyInteger::Unsigned(value) => QueryValue::Property(VertexPropertyValue::Integer(*value)),
+                crate::VertexPropertyInteger::Signed(value) => QueryValue::Property(VertexPropertyValue::SignedInteger(*value)),
+            })
+            .collect(),
+        crate::VertexPropertyList::Float(values) => values.iter().copied().map(QueryValue::Float).collect(),
+        crate::VertexPropertyList::String(values) => values
+            .iter()
+            .cloned()
+            .map(|value| QueryValue::Property(VertexPropertyValue::String(value)))
+            .collect(),
+        crate::VertexPropertyList::Date(values) => values
+            .iter()
+            .copied()
+            .map(|value| QueryValue::Property(VertexPropertyValue::Date(value)))
+            .collect(),
+    }
+}
+
+#[cfg(feature = "opencypher")]
 fn compare_query_values(left: &QueryValue, right: &QueryValue) -> std::cmp::Ordering {
+    if let (Some(left), Some(right)) = (query_value_as_bool(left), query_value_as_bool(right)) {
+        return left.cmp(&right);
+    }
+    if let (Some(left), Some(right)) = (query_value_as_numeric(left), query_value_as_numeric(right)) {
+        return numeric_property_order(&left, &right).expect("both sides are numeric");
+    }
     match (left, right) {
         (QueryValue::Null, QueryValue::Null) => std::cmp::Ordering::Equal,
-        (QueryValue::VertexId(left), QueryValue::VertexId(right))
-        | (QueryValue::VertexId(left), QueryValue::Count(right))
-        | (QueryValue::Count(left), QueryValue::VertexId(right))
-        | (QueryValue::Count(left), QueryValue::Count(right)) => left.cmp(right),
-        (QueryValue::Float(left), QueryValue::Float(right)) => left.cmp(right),
         (QueryValue::Property(left), QueryValue::Property(right)) => compare_vertex_property_order(left, right),
-        (QueryValue::List(left), QueryValue::List(right)) => {
-            for (left, right) in left.iter().zip(right.iter()) {
-                let ordering = compare_query_values(left, right);
-                if ordering != std::cmp::Ordering::Equal {
-                    return ordering;
-                }
-            }
-            left.len().cmp(&right.len())
+        (QueryValue::List(left), QueryValue::List(right)) => compare_slices(left, right, compare_query_values),
+        (QueryValue::List(left), QueryValue::Property(VertexPropertyValue::List(right))) => {
+            let right = property_list_to_query_values(right);
+            compare_slices(left, &right, compare_query_values)
+        }
+        (QueryValue::Property(VertexPropertyValue::List(left)), QueryValue::List(right)) => {
+            let left = property_list_to_query_values(left);
+            compare_slices(&left, right, compare_query_values)
         }
         (QueryValue::Path(left), QueryValue::Path(right)) => left.cmp(right),
-        (QueryValue::Bool(left), QueryValue::Bool(right)) => left.cmp(right),
         (QueryValue::GraphValue(left), QueryValue::GraphValue(right)) => left.cmp(right),
         _ => query_value_rank(left).cmp(&query_value_rank(right)),
     }
@@ -11763,17 +11809,22 @@ fn property_list_rank(value: &crate::VertexPropertyList) -> u8 {
 #[cfg(feature = "opencypher")]
 fn query_value_rank(value: &QueryValue) -> u8 {
     match value {
-        QueryValue::Bool(_) => 1,
-        QueryValue::VertexId(_) | QueryValue::Count(_) => 2,
-        QueryValue::Float(_) => 3,
-        QueryValue::Property(value) => 4 + vertex_property_rank(value),
-        QueryValue::List(_) => 8,
-        QueryValue::Path(_) => 9,
-        QueryValue::Record(_) => 10,
-        QueryValue::Temporal(_) => 11,
-        QueryValue::Decimal(_) => 12,
-        QueryValue::Bytes(_) => 13,
-        QueryValue::GraphValue(_) => 14,
+        QueryValue::Bool(_) | QueryValue::Property(VertexPropertyValue::Bool(_)) => 1,
+        QueryValue::VertexId(_)
+        | QueryValue::Count(_)
+        | QueryValue::Float(_)
+        | QueryValue::Property(
+            VertexPropertyValue::Integer(_) | VertexPropertyValue::SignedInteger(_) | VertexPropertyValue::Float(_),
+        ) => 2,
+        QueryValue::Property(VertexPropertyValue::String(_)) => 3,
+        QueryValue::Property(VertexPropertyValue::Date(_)) => 4,
+        QueryValue::List(_) | QueryValue::Property(VertexPropertyValue::List(_)) => 5,
+        QueryValue::Path(_) => 6,
+        QueryValue::Record(_) => 7,
+        QueryValue::Temporal(_) => 8,
+        QueryValue::Decimal(_) => 9,
+        QueryValue::Bytes(_) => 10,
+        QueryValue::GraphValue(_) => 11,
         QueryValue::Null => u8::MAX,
     }
 }
@@ -12000,4 +12051,92 @@ fn relationship_rows_for_edge(
         ));
     }
     rows
+}
+
+#[cfg(all(test, feature = "opencypher"))]
+mod tests {
+    use std::cmp::Ordering;
+    use std::sync::Arc;
+
+    use slatedb::object_store::memory::InMemory;
+
+    use super::*;
+    use crate::{GraphOpenOptions, QueryContext, QueryFloat, QueryValue};
+
+    #[test]
+    fn compare_query_values_unifies_equivalent_variants() {
+        assert_eq!(
+            compare_query_values(
+                &QueryValue::VertexId(1),
+                &QueryValue::Property(VertexPropertyValue::Integer(1))
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_query_values(
+                &QueryValue::Count(1),
+                &QueryValue::Property(VertexPropertyValue::SignedInteger(1))
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_query_values(
+                &QueryValue::VertexId(1),
+                &QueryValue::Float(QueryFloat(1.0))
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_query_values(
+                &QueryValue::Bool(true),
+                &QueryValue::Property(VertexPropertyValue::Bool(true))
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_query_values(
+                &QueryValue::List(vec![QueryValue::VertexId(1)]),
+                &QueryValue::Property(VertexPropertyValue::List(crate::VertexPropertyList::Integer(vec![
+                    crate::VertexPropertyInteger::Unsigned(1)
+                ])))
+            ),
+            Ordering::Equal
+        );
+    }
+
+    #[tokio::test]
+    async fn union_deduplicates_equal_values_across_query_value_variants() {
+        let store = Arc::new(InMemory::new());
+        let shard = GraphShard::open_standalone_writer_with_options("repro-union-dedup", store, GraphOpenOptions::default())
+            .await
+            .unwrap();
+
+        shard
+            .execute_opencypher(
+                QueryContext::new("cell-0", "create-union"),
+                "CREATE (a {id: 1, x: 1})",
+            )
+            .await
+            .unwrap();
+
+        let union_id_lit = shard
+            .execute_opencypher_rows(
+                QueryContext::new("cell-0", "union-id-lit"),
+                "MATCH (a {id: 1}) RETURN a.id AS v UNION MATCH (a {id: 1}) RETURN 1 AS v",
+            )
+            .await
+            .unwrap();
+        assert_eq!(union_id_lit.rows.len(), 1);
+
+        let union_count_prop = shard
+            .execute_opencypher_rows(
+                QueryContext::new("cell-0", "union-count-prop"),
+                "MATCH (a {id: 1}) RETURN count(*) AS v UNION MATCH (a {id: 1}) RETURN a.x AS v",
+            )
+            .await
+            .unwrap();
+        assert_eq!(union_count_prop.rows.len(), 1);
+
+        shard.close().await.unwrap();
+    }
 }
