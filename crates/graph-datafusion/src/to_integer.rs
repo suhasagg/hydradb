@@ -92,7 +92,7 @@ fn scalar_to_integer(value: &ScalarValue) -> Result<Option<i128>> {
     match value {
         ScalarValue::Null => Ok(None),
         ScalarValue::Boolean(value) => Ok(value.map(i128::from)),
-        ScalarValue::Decimal128(value, _, _) => Ok(*value),
+        ScalarValue::Decimal128(value, _, scale) => value.map(|raw| truncate_decimal128(raw, *scale)).transpose(),
         ScalarValue::Float64(value) => value.map(truncate_float).transpose(),
         ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) => match value.as_deref() {
             Some(value) => parse_string(value),
@@ -115,9 +115,11 @@ fn array_to_integer(array: &Arc<dyn Array>, row: usize) -> Result<Option<i128>> 
         DataType::Boolean => Ok(Some(i128::from(
             array.as_any().downcast_ref::<BooleanArray>().expect("boolean type").value(row),
         ))),
-        DataType::Decimal128(_, _) => Ok(Some(
+        DataType::Decimal128(_, scale) => truncate_decimal128(
             array.as_any().downcast_ref::<Decimal128Array>().expect("decimal type").value(row),
-        )),
+            *scale,
+        )
+        .map(Some),
         DataType::Float64 => truncate_float(array.as_any().downcast_ref::<Float64Array>().expect("float type").value(row)).map(Some),
         DataType::Utf8 => parse_string(array.as_any().downcast_ref::<StringArray>().expect("string type").value(row)),
         _ => Err(DataFusionError::Execution("toInteger conversion failed".into())),
@@ -212,6 +214,24 @@ fn truncate_decimal_text(value: &str) -> Result<i128> {
         .map_err(|_| DataFusionError::Execution("toInteger conversion is out of range".into()))
 }
 
+fn truncate_decimal128(value: i128, scale: i8) -> Result<i128> {
+    if scale == 0 || value == 0 {
+        return Ok(value);
+    }
+    if scale > 0 {
+        let Some(factor) = 10_i128.checked_pow(u32::from(scale.unsigned_abs())) else {
+            return Ok(0);
+        };
+        return Ok(value / factor);
+    }
+    let factor = 10_i128
+        .checked_pow(u32::from(scale.unsigned_abs()))
+        .ok_or_else(|| DataFusionError::Execution("toInteger conversion is out of range".into()))?;
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| DataFusionError::Execution("toInteger conversion is out of range".into()))
+}
+
 fn truncate_float(value: f64) -> Result<i128> {
     const I64_EXCLUSIVE_UPPER: f64 = 9_223_372_036_854_775_808.0;
     let truncated = value.trunc();
@@ -237,5 +257,83 @@ pub fn to_integer_graph_value(value: Option<&CypherValue>) -> Result<CypherValue
             | CypherValue::Path(_),
         ) => Err(DataFusionError::Execution("toInteger conversion failed".into())),
         _ => Err(DataFusionError::Execution("toInteger conversion failed".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{Array, Decimal128Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::ScalarValue;
+    use datafusion::prelude::{col, lit, SessionContext};
+
+    use super::*;
+
+    #[test]
+    fn to_integer_truncates_scaled_decimal128_scalar_and_array() {
+        futures::executor::block_on(async {
+            let ctx = SessionContext::new();
+
+            let df = ctx
+                .read_empty()
+                .unwrap()
+                .select(vec![
+                    to_integer(lit(ScalarValue::Decimal128(Some(1234), 38, 2))).alias("pos"),
+                    to_integer(lit(ScalarValue::Decimal128(Some(-999), 38, 2))).alias("neg"),
+                    to_integer(lit(ScalarValue::Decimal128(Some(5), 38, -2))).alias("neg_scale"),
+                ])
+                .unwrap();
+            let batches = df.collect().await.unwrap();
+            assert_eq!(
+                batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                12
+            );
+            assert_eq!(
+                batches[0]
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                -9
+            );
+            assert_eq!(
+                batches[0]
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0),
+                500
+            );
+
+            let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Decimal128(38, 2), true)]));
+            let arr = Decimal128Array::from(vec![Some(1234), Some(500), Some(-999), None])
+                .with_data_type(DataType::Decimal128(38, 2));
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap();
+            let df = ctx
+                .read_batch(batch)
+                .unwrap()
+                .select(vec![to_integer(col("d")).alias("v")])
+                .unwrap();
+            let batches = df.collect().await.unwrap();
+            let out = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert_eq!(out.value(0), 12);
+            assert_eq!(out.value(1), 5);
+            assert_eq!(out.value(2), -9);
+            assert!(out.is_null(3));
+        });
     }
 }
